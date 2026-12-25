@@ -98,7 +98,13 @@ pub fn discover_plugins(plugin_dir: &Path) -> Vec<DiscoveredPlugin> {
         }
 
         match read_manifest(&path.join("plugin.toml")) {
-            Err(e) => found.push(broken(&name, &path, e)),
+            Err(e) => {
+                let error = match nested_plugin(&path) {
+                    Some(inner) => format!("plugin.toml is one folder too deep, move {name}/{inner} up into plugins"),
+                    None => e,
+                };
+                found.push(broken(&name, &path, error));
+            }
             Ok(manifest) => {
                 let entry_path = path.join(&manifest.entry);
                 if entry_path.is_file() {
@@ -139,6 +145,16 @@ fn broken(slug: &str, dir: &Path, error: String) -> DiscoveredPlugin {
         },
         error: Some(error),
     }
+}
+
+/// the only direct subfolder with a plugin.toml, if `dir` has no plugin.toml itself
+fn nested_plugin(dir: &Path) -> Option<String> {
+    if dir.join("plugin.toml").exists() {
+        return None;
+    }
+    let mut inner = std::fs::read_dir(dir).ok()?.flatten().filter(|e| e.path().join("plugin.toml").is_file());
+    let only = inner.next()?;
+    inner.next().is_none().then(|| only.file_name().to_string_lossy().into_owned())
 }
 
 fn read_manifest(path: &Path) -> Result<PluginManifest, String> {
@@ -199,4 +215,49 @@ fn lua_mentions(dir: &Path, depth: u8, needles: &[&str]) -> bool {
         let text: String = std::fs::read_to_string(&path).unwrap_or_default().split_whitespace().collect();
         needles.iter().any(|call| text.contains(call))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// puts a working plugin in each of `plugins`, then returns what discovery says about "outer"
+    fn outer_error(test: &str, plugins: &[&str]) -> Option<String> {
+        let dir = std::env::temp_dir().join(format!("hebnix-manifest-{test}-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("outer/empty")).unwrap();
+        for plugin in plugins {
+            let plugin = dir.join(plugin);
+            std::fs::create_dir_all(&plugin).unwrap();
+            std::fs::write(plugin.join("plugin.toml"), "name = \"Test\"\nentry = \"main.lua\"").unwrap();
+            std::fs::write(plugin.join("main.lua"), "").unwrap();
+        }
+        let found = discover_plugins(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].slug, "outer");
+        found[0].error.clone()
+    }
+
+    #[test]
+    fn plugin_nested_once_says_which_folder_to_move() {
+        assert_eq!(
+            outer_error("nested", &["outer/inner"]).as_deref(),
+            Some("plugin.toml is one folder too deep, move outer/inner up into plugins")
+        );
+    }
+
+    #[test]
+    fn folder_without_a_plugin_has_no_plugin_toml() {
+        assert_eq!(outer_error("none", &[]).as_deref(), Some("no plugin.toml"));
+    }
+
+    #[test]
+    fn folder_with_several_plugins_has_no_plugin_toml() {
+        assert_eq!(outer_error("several", &["outer/a", "outer/b"]).as_deref(), Some("no plugin.toml"));
+    }
+
+    #[test]
+    fn normal_plugin_has_no_error() {
+        assert_eq!(outer_error("normal", &["outer"]), None);
+    }
 }
